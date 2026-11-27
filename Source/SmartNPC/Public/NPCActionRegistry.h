@@ -17,8 +17,8 @@ enum class EToolKind : uint8
 	/** 立即完成：只读世界，返回一段 JSON（query_world）。 */
 	Query,
 
-	/** 交给行为树执行，完成后由 BT 上报（move_to）。 */
-	BlockingBT,
+	/** 交给行为树执行：启动即返回 Started，完成 / 失败由行为树上报并转成 ActionCompleted 事件（move_to）。 */
+	AsyncBT,
 };
 
 /**
@@ -55,3 +55,7 @@ FString BuildActionPromptLines();
 
 /** 所有可用工具 id，用于错误提示（"可用工具：..."）。 */
 FString BuildAvailableToolsHint();
+
+/** 行为状态名（黑板枚举显示名，小写）→ 一句持久意图，写进 system prompt。
+ *  加一个状态 = 这张表加一行；找不到时退回「原地待命」。 */
+FString BuildPersistentIntentHint(const FString& StateName);

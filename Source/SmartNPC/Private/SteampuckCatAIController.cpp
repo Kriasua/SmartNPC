@@ -7,7 +7,10 @@
 #include "Perception/AIPerceptionComponent.h"
 #include "BehaviorTree/BlackboardComponent.h"
 #include "BehaviorTree/BlackboardData.h"
+#include "BehaviorTree/BehaviorTreeComponent.h"
 #include "BehaviorTree/Blackboard/BlackboardKeyType_Enum.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PawnMovementComponent.h"
 #include "Kismet/GameplayStatics.h"
@@ -20,6 +23,8 @@
 #include "Serialization/JsonSerializer.h"
 #include "HealthComponent.h"
 #include "NPCActionRegistry.h"
+#include "SmartNPCEventBus.h"
+#include "SmartNPCSelfAttributeWatchComponent.h"
 
 namespace
 {
@@ -33,7 +38,8 @@ namespace
 ASteampuckCatAIController::ASteampuckCatAIController()
 {
 	// 需要 Tick：黑板要等 RunBehaviorTree 之后才存在，所以要在这里补写一次初始状态；
-	// 另外负责 move_to 的兜底超时。
+	// 另外每帧同步一次「黑板里的行为状态 → 大脑」，因为 BT 的 Set Behaviour 任务会绕过控制器直写黑板。
+	// move_to 没有兜底超时：走多久都不占住大脑，完成 / 失败由行为树自己上报。
 	PrimaryActorTick.bCanEverTick = true;
 
 	// 创建感知组件
@@ -53,6 +59,10 @@ ASteampuckCatAIController::ASteampuckCatAIController()
 	
 	// 创建并配置预测(Prediction)感知
 	PredictionConfig = CreateDefaultSubobject<UAISenseConfig_Prediction>(TEXT("PredictionConfig"));
+
+	// 自身属性变化监听：挂在控制器上（不是 Pawn 上 —— 玩家自己也可能骑同一套猫蓝图，
+	// 监听器只该跟着「有 AI 控制器的 NPC」走）。区域 Actor 按 Region 标签动态发现。
+	SelfAttributeWatch = CreateDefaultSubobject<USmartNPCSelfAttributeWatchComponent>(TEXT("SelfAttributeWatch"));
 
 	AIPerceptionComp->ConfigureSense(*SightConfig);
 	AIPerceptionComp->ConfigureSense(*PredictionConfig);
@@ -79,12 +89,21 @@ void ASteampuckCatAIController::OnPossess(APawn* InPawn)
 	Super::OnPossess(InPawn);
 
 	bInitialStateApplied = false;
-	bHasPendingTool = false;
+	bHasPendingMove = false;
+	PendingMove = FPendingMove();
+	LastMoveResultCode.Reset();
+	LastObservedBehaviourName.Reset();
+	ActiveToolDecisionSerial = 0;
+	ActiveToolStep = 0;
+	FaceTarget.Reset();
+	FaceElapsedSeconds = 0.f;
 
 	// 决策出口挂在 Pawn 的组件上；OnPossess 是"控制器已拿到 Pawn"的最早时机。
 	if (UAIBrainComponent* Component = InPawn ? InPawn->FindComponentByClass<UAIBrainComponent>() : nullptr)
 	{
 		Component->OnNPCDecision.AddDynamic(this, &ASteampuckCatAIController::HandleLLMDecision);
+		// 打断只被允许「停」：大脑负责清队列与杀调用，停下这个动作落到这里。
+		Component->OnNPCInterrupted.AddDynamic(this, &ASteampuckCatAIController::HandleBrainInterrupted);
 		Brain = Component;
 		UE_LOG(LogTemp, Log, TEXT("[LLM] controller bound to %s"), *Component->GetName());
 	}
@@ -92,9 +111,14 @@ void ASteampuckCatAIController::OnPossess(APawn* InPawn)
 
 void ASteampuckCatAIController::OnUnPossess()
 {
+	// 松手了就别再对着谁转。
+	FaceTarget.Reset();
+	FaceElapsedSeconds = 0.f;
+
 	if (Brain.IsValid())
 	{
 		Brain->OnNPCDecision.RemoveDynamic(this, &ASteampuckCatAIController::HandleLLMDecision);
+		Brain->OnNPCInterrupted.RemoveDynamic(this, &ASteampuckCatAIController::HandleBrainInterrupted);
 		Brain.Reset();
 	}
 
@@ -104,6 +128,9 @@ void ASteampuckCatAIController::OnUnPossess()
 void ASteampuckCatAIController::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+
+	// 转身动画：每帧按固定角速度朝目标转一点（看见玩家时启动）。
+	UpdateFacingTurn(DeltaSeconds);
 
 	// 初始状态：Patrol。黑板要等 BP 里的 RunBehaviorTree 才有，所以在这里补一次。
 	if (!bInitialStateApplied)
@@ -115,24 +142,16 @@ void ASteampuckCatAIController::Tick(float DeltaSeconds)
 			BlackboardComp->ClearValue(TEXT("ChasingTarget"));
 			bInitialStateApplied = true;
 
+			LastObservedBehaviourName = ReadBehaviourName();
+
 			UE_LOG(LogTemp, Warning, TEXT("[LLM] initial state = patrol"));
 		}
 		return;
 	}
 
-	// move_to 兜底：行为树一直没上报（例如根节点没跑到那条分支）就强制超时。
-	if (bHasPendingTool && MoveToTimeoutSeconds > 0.f)
-	{
-		const double Elapsed = FPlatformTime::Seconds() - PendingMove.StartedAt;
-		if (Elapsed > MoveToTimeoutSeconds)
-		{
-			UE_LOG(LogTemp, Warning, TEXT("[LLM] move_to watchdog fired after %.1fs"), Elapsed);
-			bHasPendingTool = false;
-			PendingMove = FPendingMove();
-			SendToolResult(TEXT("move_to"), false, TEXT("TimedOut"), FString(),
-				TEXT("timeout"), TEXT("超时还没走到，可能被挡住了；先 query_world 换个目标"));
-		}
-	}
+	// 黑板里的状态是唯一真相：BT 的 SetNPCBehaviour 任务直写黑板、不会经过 WriteBehaviour，
+	// 所以每帧比对一次，变了才推给大脑（system prompt 的「当前状态」不能慢半拍）。
+	SyncObservedBehaviour();
 }
 
 void ASteampuckCatAIController::OnMoveCompleted(FAIRequestID RequestID, const FPathFollowingResult& Result)
@@ -146,21 +165,27 @@ void ASteampuckCatAIController::OnMoveCompleted(FAIRequestID RequestID, const FP
 		: TEXT("<unknown>");
 
 	APawn* Cat = GetPawn();
-	const double DistanceM = (Cat && bHasPendingTool)
+	const double DistanceM = (Cat && bHasPendingMove)
 		? FVector::Dist(Cat->GetActorLocation(), PendingMove.GoalLocation) / 100.0
 		: -1.0;
 
-	// 只在"有工具在等结果"时用 Warning，否则降到 Verbose：
+	// 待上报移动的导航结果码：失败事件里的 reason 用它（Blocked / OffPath / Aborted ...）。
+	if (bHasPendingMove)
+	{
+		LastMoveResultCode = CodeName;
+	}
+
+	// 只在"有移动在等结果"时用 Warning，否则降到 Verbose：
 	// GoTo 分支每次移动完成后会重跑，逐帧打 Warning 会把日志刷爆。
 	// 注意：UE_LOG 的 verbosity 必须是编译期常量，所以这里分成两段写，不能传变量。
-	if (bHasPendingTool)
+	if (bHasPendingMove)
 	{
-		UE_LOG(LogTemp, Warning, TEXT("[AI] OnMoveCompleted: code=%s | distance_to_goal=%.1fm | pending_tool=yes"),
+		UE_LOG(LogTemp, Warning, TEXT("[AI] OnMoveCompleted: code=%s | distance_to_goal=%.1fm | pending_move=yes"),
 			*CodeName, DistanceM);
 	}
 	else
 	{
-		UE_LOG(LogTemp, Verbose, TEXT("[AI] OnMoveCompleted: code=%s | distance_to_goal=%.1fm | pending_tool=no"),
+		UE_LOG(LogTemp, Verbose, TEXT("[AI] OnMoveCompleted: code=%s | distance_to_goal=%.1fm | pending_move=no"),
 			*CodeName, DistanceM);
 	}
 
@@ -180,6 +205,8 @@ void ASteampuckCatAIController::onTargetPerceptionUpdated(AActor* Actor, FAIStim
 	// 感知只写"事实"：看不看得见 + 最后位置。行为状态由 LLM 决定（NPCBehaviour），
 	// 这样感知和 LLM 就不会抢同一把方向盘。
 	const bool bSensed = Stimulus.WasSuccessfullySensed();
+	const bool bWasInSight = BlackboardComp->GetValueAsBool(TEXT("IsPlayerInSight"));
+
 	BlackboardComp->SetValueAsBool(TEXT("IsPlayerInSight"), bSensed);
 
 	if (!bSensed)
@@ -187,6 +214,172 @@ void ASteampuckCatAIController::onTargetPerceptionUpdated(AActor* Actor, FAIStim
 		// 丢失瞬间记下位置，留给"搜索"分支当圆心。
 		BlackboardComp->SetValueAsVector(TEXT("LastKnownLocation"), Stimulus.StimulusLocation);
 	}
+
+	// 事实没变就不是「变化」：同一「来源 + 是否可见」只在真正翻转时发一条事件。
+	// 引擎对视觉刺激的刷新比玩家进出频繁得多，靠这一句避免感知事件刷屏。
+	// 反面代价（已接受）：那条事件如果在队列里被丢弃（无 key / 重投用尽，见规格「消费与失败」），
+	// 不会因为状态没变而重发 —— 队列本来就是有损的，等下一次翻转即可。
+	if (bWasInSight == bSensed)
+	{
+		UE_LOG(LogTemp, Verbose, TEXT("[AI] perception unchanged (visible=%s); no event"),
+			bSensed ? TEXT("true") : TEXT("false"));
+		return;
+	}
+
+	// 看见的瞬间先转过去：行为树只在追/打的分支里有朝向节点，待命/巡逻时没有。
+	// 只转 yaw，不写黑板状态 —— 引擎可以「转」，启动新行为仍然只来自模型。
+	if (bSensed)
+	{
+		StartFacingTurn(Actor);
+	}
+
+	// 退化开关（票 08，`SmartNPC.Autonomous 0`）：关掉的是**事件源**，不是感知。
+	// 上面的黑板事实（IsPlayerInSight / LastKnownLocation）与转身已经发生，
+	// 这里只是不再把「看见 / 丢失」发布成事件 —— 于是没有模型调用，退回一问一答做 A/B。
+	// 重新打开**不会补发**当前状态：感知是「变化」事件，猫只对下一次翻转有反应
+	// （这是既有语义，不是开关的 bug —— 想立刻看到反应就动一下、让视野翻转一次）。
+	if (!IsAgentAutonomousEnabled())
+	{
+		UE_LOG(LogTemp, Verbose,
+			TEXT("[AI] autonomous event sources OFF; perception event suppressed (visible=%s)"),
+			bSensed ? TEXT("true") : TEXT("false"));
+		return;
+	}
+
+	// 发一条「感知变化」事件：来源 = 被感知者，载荷 = 看见/丢失。档位是「分批」，
+	// 大脑会等到下一个 Persona 节拍再成批（节拍本身不是模型调用）。
+	USmartNPCEventBus* Bus = USmartNPCEventBus::Get(GetWorld());
+	if (!Bus)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[AI] perception event dropped: no event bus in this world"));
+		return;
+	}
+
+	if (!Bus->PublishPerceptionChanged(Actor, GetPawn(), bSensed, BuildPerceptionPayload(Actor, bSensed, Stimulus)))
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[AI] perception event dropped: %s has no subscribed brain"),
+			*GetNameSafe(GetPawn()));
+	}
+}
+
+void ASteampuckCatAIController::StartFacingTurn(AActor* Target)
+{
+	APawn* Cat = GetPawn();
+	if (!Cat || !Target) return;
+
+	const FRotator Current = Cat->GetActorRotation();
+	const float DesiredYaw = (Target->GetActorLocation() - Cat->GetActorLocation()).Rotation().Yaw;
+
+	// 0 = 老行为：瞬间拍过去（留着做 A/B 对比）。
+	if (TurnRateDegPerSec <= 0.f)
+	{
+		Cat->SetActorRotation(FRotator(Current.Pitch, DesiredYaw, Current.Roll));
+		FaceTarget.Reset();
+		UE_LOG(LogTemp, Warning, TEXT("[AI] turned to face %s (instant, yaw %.1f -> %.1f)"),
+			*Target->GetName(), Current.Yaw, DesiredYaw);
+		return;
+	}
+
+	FaceTarget = Target;
+	FaceElapsedSeconds = 0.f;
+
+	UE_LOG(LogTemp, Warning, TEXT("[AI] turn start -> %s (yaw %.1f -> %.1f, %.0f deg/s)"),
+		*Target->GetName(), Current.Yaw, DesiredYaw, TurnRateDegPerSec);
+}
+
+void ASteampuckCatAIController::UpdateFacingTurn(float DeltaSeconds)
+{
+	AActor* Target = FaceTarget.Get();
+	if (!Target)
+	{
+		FaceTarget.Reset();
+		return;
+	}
+
+	APawn* Cat = GetPawn();
+	if (!Cat)
+	{
+		FaceTarget.Reset();
+		return;
+	}
+
+	// 正在走路、而且运动组件自己管朝向（bOrientRotationToMovement）时把手放开：
+	// 两个写入者各转一帧会让猫抖。走路时的朝向本来就该由运动组件负责。
+	if (const ACharacter* AsCharacter = Cast<ACharacter>(Cat))
+	{
+		const UCharacterMovementComponent* MoveComp = AsCharacter->GetCharacterMovement();
+		if (MoveComp && MoveComp->bOrientRotationToMovement && MoveComp->Velocity.SizeSquared2D() > FMath::Square(10.f))
+		{
+			UE_LOG(LogTemp, Log, TEXT("[AI] turn handed to movement (moving %.0f cm/s)"),
+				MoveComp->Velocity.Size2D());
+			FaceTarget.Reset();
+			return;
+		}
+	}
+
+	FaceElapsedSeconds += DeltaSeconds;
+
+	const FRotator Current = Cat->GetActorRotation();
+	const float DesiredYaw = (Target->GetActorLocation() - Cat->GetActorLocation()).Rotation().Yaw;
+	const float NewYaw = FMath::FixedTurn(Current.Yaw, DesiredYaw, TurnRateDegPerSec * DeltaSeconds);
+
+	// 只转 yaw，保留原来的 pitch / roll（猫是贴地的角色，俯仰交给动画）。
+	Cat->SetActorRotation(FRotator(Current.Pitch, NewYaw, Current.Roll));
+
+	const float RemainingDegrees = FMath::Abs(FRotator::NormalizeAxis(DesiredYaw - NewYaw));
+	if (RemainingDegrees <= TurnToleranceDegrees || FaceElapsedSeconds >= TurnDurationSeconds)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[AI] turn done (remaining=%.1f deg, %.2fs)"),
+			RemainingDegrees, FaceElapsedSeconds);
+		FaceTarget.Reset();
+	}
+}
+
+FString ASteampuckCatAIController::BuildPerceptionPayload(AActor* PerceivedActor, bool bVisible, const FAIStimulus& Stimulus)
+{
+	APawn* Cat = GetPawn();
+	TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+
+	// 用模型已经认识的那套 id：玩家就是 player:0，其余走 actor:N（query_world 同一套）。
+	FString TargetId = TEXT("actor:?");
+	if (PerceivedActor)
+	{
+		TargetId = (PerceivedActor == GetPlayerPawn()) ? TEXT("player:0") : RegisterActor(PerceivedActor);
+	}
+
+	Payload->SetBoolField(TEXT("visible"), bVisible);
+	Payload->SetStringField(TEXT("target"), TargetId);
+
+	if (bVisible)
+	{
+		if (Cat && PerceivedActor)
+		{
+			// 距离给整数米：模型的 JSON writer 按 17 位有效数字打印 double，
+			// 2.4 会变成 2.4000000000000004 —— 白白浪费 token，也难看。
+			Payload->SetNumberField(TEXT("distance_m"),
+				FMath::RoundToInt(FVector::Dist(Cat->GetActorLocation(), PerceivedActor->GetActorLocation()) / 100.0));
+		}
+	}
+	else
+	{
+		// 丢失：给最后位置。坐标比 id 有用 —— 玩家已经不在那儿了，id 也不能当目标走。
+		Payload->SetStringField(TEXT("last_location"), Stimulus.StimulusLocation.ToCompactString());
+		if (Cat)
+		{
+			Payload->SetNumberField(TEXT("distance_m"),
+				FMath::RoundToInt(FVector::Dist(Cat->GetActorLocation(), Stimulus.StimulusLocation) / 100.0));
+		}
+	}
+
+	FString Json;
+	const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Json);
+	if (!FJsonSerializer::Serialize(Payload.ToSharedRef(), Writer))
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[AI] failed to serialize perception payload"));
+		return FString();
+	}
+
+	return Json;
 }
 
 // ---------------------------------------------------------------------------
@@ -195,6 +388,11 @@ void ASteampuckCatAIController::onTargetPerceptionUpdated(AActor* Actor, FAIStim
 
 void ASteampuckCatAIController::HandleLLMDecision(FNPCDecision Decision)
 {
+	// 本次工具调用属于哪条决策链、第几步：SendToolResult 原样带回，供大脑丢弃迟到的上报。
+	// 必须在任何提前 return 之前记下 —— 连 unknown_tool 的回填也要对得上代号。
+	ActiveToolDecisionSerial = Decision.DecisionSerial;
+	ActiveToolStep = Decision.Step;
+
 	const FActionRuntime* Spec = FindActionRuntimeById(Decision.ToolId);
 	if (!Spec)
 	{
@@ -268,6 +466,15 @@ bool ASteampuckCatAIController::ApplyMoveToAction(UBlackboardComponent& Blackboa
 		}
 	}
 
+	// 新的 move_to 顶掉还没上报的旧移动：旧移动是被新指令取代的，不算失败。
+	// 不发 ActionCompleted —— 否则旧目标的「到达 / 失败」会变成一条幽灵事件，
+	// 在新移动开始后才弹给模型（玩家改道时尤其明显）。
+	const bool bSuperseded = bHasPendingMove;
+	if (bSuperseded)
+	{
+		DropPendingMove(TEXT("superseded"));
+	}
+
 	// 用「坐标」代替「追 Actor」：实测同一个目标点，MoveToActor 被引擎拒绝，
 	// MoveToLocation 却能成功（与接受半径、Stop on Overlap 无关）。
 	// 所以 move_to 一律走 TargetLocation，由行为树里的 GoTo 分支执行。
@@ -281,20 +488,60 @@ bool ASteampuckCatAIController::ApplyMoveToAction(UBlackboardComponent& Blackboa
 		return true;
 	}
 
-	PendingMove.ToolId = TEXT("move_to");
+	FString TargetName = Target->GetActorNameOrLabel();
+	if (TargetName.Len() > 32)
+	{
+		TargetName = TargetName.Left(32);
+	}
+
 	PendingMove.TargetId = Decision.Target;
+	PendingMove.TargetName = TargetName;
 	PendingMove.Target = Target;
 	PendingMove.GoalLocation = GoalLocation;
 	PendingMove.StartedAt = FPlatformTime::Seconds();
-	bHasPendingTool = true;
+	bHasPendingMove = true;
+	LastMoveResultCode.Reset();
 
-	UE_LOG(LogTemp, Warning, TEXT("[LLM] move_to started: target=%s goal=%s"),
-		*Decision.Target, *GoalLocation.ToCompactString());
-	return true;    // 结果稍后由行为树上报
+	// 目标定下来之后才推意图：WriteBehaviour 时 PendingMove 还是空的。
+	PushHintsToBrain();
+
+	// 改道时只改 TargetLocation 不够：行为树里的 Move To 不会因为目标点变化而中止
+	//（实测它会继续走到旧目标，然后在旧目标处触发一次「到达」上报 —— 被记到新目标头上）。
+	// 显式让行为树中止当前分支、按新黑板重新选分支：旧 Move To 以 Aborted 结束，
+	// 不会跑失败上报，新分支会用新的 TargetLocation 重新起步。
+	if (bSuperseded)
+	{
+		if (UBehaviorTreeComponent* BehaviorComp = Cast<UBehaviorTreeComponent>(GetBrainComponent()))
+		{
+			BehaviorComp->RestartTree(EBTRestartMode::ForceReevaluateRootNode);
+			UE_LOG(LogTemp, Warning, TEXT("[LLM] move_to reroute: behavior tree restarted for new target=%s"),
+				*Decision.Target);
+		}
+	}
+
+	UE_LOG(LogTemp, Warning,
+		TEXT("[LLM] move_to started: target=%s name=\"%s\" goal=%s decision=#%d step=%d (non-blocking)"),
+		*Decision.Target, *TargetName, *GoalLocation.ToCompactString(), Decision.DecisionSerial, Decision.Step);
+
+	// 立即回填 Started：本次决策链马上就能说「这就去」并结束；走路继续，完成 / 失败另发事件。
+	// 这就是票 05 的核心 —— 走多久都不再占住大脑。
+	TSharedPtr<FJsonObject> Started = MakeShared<FJsonObject>();
+	Started->SetStringField(TEXT("target"), Decision.Target);
+	Started->SetStringField(TEXT("status"), TEXT("started"));
+
+	FString Json;
+	const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Json);
+	FJsonSerializer::Serialize(Started.ToSharedRef(), Writer);
+
+	SendToolResult(TEXT("move_to"), true, TEXT("Started"), Json, FString(), FString());
+	return true;
 }
 
 bool ASteampuckCatAIController::ApplyIdleAction(UBlackboardComponent& BlackboardComp, const FNPCDecision& Decision)
 {
+	// 停 = 放弃还没走完的移动；BT 的 GoTo 分支会被黑板状态变化中止，不会再有完成上报。
+	DropPendingMove(TEXT("idle_tool"));
+
 	// 停止一切行为，原地站住。枚举里的显示名是 "Default"，但对模型统一叫 "idle"。
 	BlackboardComp.ClearValue(TEXT("ChasingTarget"));
 	BlackboardComp.ClearValue(TEXT("TargetLocation"));
@@ -320,6 +567,11 @@ bool ASteampuckCatAIController::ApplyFollowAction(UBlackboardComponent& Blackboa
 		return true;
 	}
 
+	// 跟随/巡逻/战斗都会顶掉还没走完的 move_to：新状态由模型启动，旧移动不再等上报。
+	// 必须在写状态之前清掉 —— WriteBehaviour 会把「持久意图」重新推给大脑，
+	// 那时 PendingMove 若还在，意图就会错写成「正在前往 X」。
+	DropPendingMove(TEXT("follow"));
+
 	BlackboardComp.SetValueAsObject(TEXT("ChasingTarget"), PlayerPawn);
 	if (!WriteBehaviour(BlackboardComp, TEXT("Follow")))
 	{
@@ -334,6 +586,8 @@ bool ASteampuckCatAIController::ApplyFollowAction(UBlackboardComponent& Blackboa
 
 bool ASteampuckCatAIController::ApplyPatrolAction(UBlackboardComponent& BlackboardComp, const FNPCDecision& Decision)
 {
+	DropPendingMove(TEXT("patrol"));
+
 	BlackboardComp.ClearValue(TEXT("ChasingTarget"));
 	if (!WriteBehaviour(BlackboardComp, TEXT("Patrol")))
 	{
@@ -356,6 +610,8 @@ bool ASteampuckCatAIController::ApplyCombatAction(UBlackboardComponent& Blackboa
 		return true;
 	}
 
+	DropPendingMove(TEXT("combat"));
+
 	BlackboardComp.SetValueAsObject(TEXT("ChasingTarget"), PlayerPawn);
 	if (!WriteBehaviour(BlackboardComp, TEXT("Combat")))
 	{
@@ -374,70 +630,211 @@ bool ASteampuckCatAIController::ApplyCombatAction(UBlackboardComponent& Blackboa
 
 void ASteampuckCatAIController::ReportPendingToolResult(bool bSucceeded)
 {
-	// 同一条 Follow 分支也服务"状态跟随"，那时没有待处理工具，直接忽略。
-	if (!bHasPendingTool)
+	// 没有待上报的移动 = 迟到的重复上报（同一次移动的成功/失败各报一次），
+	// 或移动已被新状态顶掉。这里什么都别做 —— 尤其不能把「失败」记到新移动头上。
+	if (!bHasPendingMove)
+	{
+		UE_LOG(LogTemp, Verbose, TEXT("[AI] late move report ignored (no pending move)"));
+		return;
+	}
+
+	APawn* Cat = GetPawn();
+	AActor* Target = PendingMove.Target.Get();
+	const bool bTargetGone = (Target == nullptr);
+	// 目标在走路途中没了（被销毁 / 流送关掉）：BT 可能仍会走到那个旧坐标并报成功，
+	// 但模型要的是「去 Cube」，Cube 没了就是失败 —— 不能拿一个空点谎称到达。
+	const bool bArrived = bSucceeded && !bTargetGone;
+
+	const FVector From = Cat ? Cat->GetActorLocation() : FVector::ZeroVector;
+	const FVector To = Target ? Target->GetActorLocation() : PendingMove.GoalLocation;
+	const int32 DistanceM = Cat ? FMath::RoundToInt(FVector::Dist(From, To) / 100.0) : 0;
+	const int32 GoalDistanceM = Cat
+		? FMath::RoundToInt(FVector::Dist(From, PendingMove.GoalLocation) / 100.0)
+		: 0;
+
+	// 迟到上报：改道时旧 Move To 的中止请求要等下一拍才生效，旧移动理论上可能在这一帧
+	// 刚好走完、抢在新移动前面报一次「到达」。猫离当前目标点还有十几米，那一定不是这次
+	// 移动的完成 —— 丢弃但保留 pending，等真正属于这次移动的上报（否则会把旧目标当成
+	// 新目标到达，模型就会说错「到了」）。
+	// 阈值 10 米：BT 的 Move To 接受半径实测约 4 米（final_distance 4.0m），留足余量。
+	constexpr int32 MaxArrivalGoalDistanceM = 10;
+	if (bSucceeded && !bTargetGone && GoalDistanceM > MaxArrivalGoalDistanceM)
+	{
+		UE_LOG(LogTemp, Warning,
+			TEXT("[AI] drop stale move report: target=%s said=success goal_distance=%dm > %dm (old target?)"),
+			*PendingMove.TargetId, GoalDistanceM, MaxArrivalGoalDistanceM);
+		return;
+	}
+
+	// 这里才真正消费这次上报。
+	const FPendingMove Move = PendingMove;
+	PendingMove = FPendingMove();
+	bHasPendingMove = false;
+
+	// 失败原因：目标消失优先；否则用导航层的结果码（blocked / off_path / invalid ...）。
+	FString Reason;
+	if (!bArrived)
+	{
+		if (bTargetGone)
+		{
+			Reason = TEXT("target_gone");
+		}
+		else if (!LastMoveResultCode.IsEmpty()
+			&& !LastMoveResultCode.Equals(TEXT("Success"), ESearchCase::IgnoreCase))
+		{
+			Reason = LastMoveResultCode.ToLower();
+		}
+		else
+		{
+			Reason = TEXT("unreachable");
+		}
+	}
+
+	const double ElapsedSeconds = FPlatformTime::Seconds() - Move.StartedAt;
+	const FString StateBefore = ReadBehaviourName();
+
+	// 失败后清掉目标（含目标点）：否则行为树会对着同一条走不通的路线反复寻路，
+	// 日志刷屏、CPU 白烧，而模型接下来会自己决定要不要换目标。
+	if (!bArrived)
+	{
+		if (UBlackboardComponent* BlackboardComp = GetBlackboardComponent())
+		{
+			BlackboardComp->ClearValue(TEXT("ChasingTarget"));
+			BlackboardComp->ClearValue(TEXT("TargetLocation"));
+		}
+
+		// 失败路径兜底：实测行为树不一定自己回 idle（上报那一刻可能还是 goto）。
+		// 引擎只被允许「停」——这里补一次强制 idle，保证猫不会对着失败点原地打转。
+		if (!ReadBehaviourName().Equals(TEXT("idle"), ESearchCase::IgnoreCase))
+		{
+			ForceIdle(TEXT("move_failed"));
+		}
+	}
+
+	// PendingMove 已清：持久意图退回「原地待命 / 按当前状态」，再推给大脑。
+	PushHintsToBrain();
+
+	UE_LOG(LogTemp, Warning,
+		TEXT("[AI] move report: target=%s status=%s reason=%s state_before=%s state_after=%s elapsed=%.1fs distance=%dm"),
+		*Move.TargetId, bArrived ? TEXT("arrived") : TEXT("failed"),
+		Reason.IsEmpty() ? TEXT("-") : *Reason,
+		*StateBefore, *ReadBehaviourName(), ElapsedSeconds, DistanceM);
+
+	// 到达 / 失败都只发一条事件：下一拍由模型自己说「到了」或解释失败。
+	PublishMoveCompleted(Move, bArrived, Reason, DistanceM);
+}
+
+void ASteampuckCatAIController::PublishMoveCompleted(const FPendingMove& Move, bool bArrived, const FString& Reason, int32 DistanceM)
+{
+	TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+	Payload->SetStringField(TEXT("action"), TEXT("move_to"));
+	Payload->SetStringField(TEXT("target"), Move.TargetId);
+	if (!Move.TargetName.IsEmpty())
+	{
+		Payload->SetStringField(TEXT("target_name"), Move.TargetName);
+	}
+	Payload->SetStringField(TEXT("status"), bArrived ? TEXT("arrived") : TEXT("failed"));
+	Payload->SetNumberField(TEXT("distance_m"), DistanceM);
+	if (!Reason.IsEmpty())
+	{
+		Payload->SetStringField(TEXT("reason"), Reason);
+	}
+
+	FString Json;
+	const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Json);
+	if (!FJsonSerializer::Serialize(Payload.ToSharedRef(), Writer))
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[AI] action completed payload failed to serialize; event dropped"));
+		return;
+	}
+
+	USmartNPCEventBus* Bus = USmartNPCEventBus::Get(GetWorld());
+	if (!Bus)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[AI] action completed event dropped: no event bus in this world"));
+		return;
+	}
+
+	// Source 与 Addressee 都是自己：这是「我的动作完成了」，不需要别人来转发。
+	if (!Bus->PublishActionCompleted(GetPawn(), TEXT("move_to"), Move.TargetId, Json))
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[AI] action completed event dropped: %s has no subscribed brain"),
+			*GetNameSafe(GetPawn()));
+	}
+}
+
+void ASteampuckCatAIController::HandleBrainInterrupted(FString Reason)
+{
+	// 硬打断：什么都不「启动」，只停。走既有 idle 路径（ForceIdle：清目标 + 写 Default），
+	// 与 ActionCompleted 失败路径共用同一条实现 —— 引擎唯一的写行为权限就是这一下。
+	// 正在进行的转身也松开：打断之后「面向谁」已经没有意义，下一帧别再写旋转。
+	FaceTarget.Reset();
+	FaceElapsedSeconds = 0.f;
+
+	const FString ReasonCode = Reason.IsEmpty() ? FString(TEXT("interrupt")) : Reason;
+	if (!ForceIdle(ReasonCode))
+	{
+		// 黑板还没建好（RunBehaviorTree 没调用）：停不下来，但队列与调用已经被大脑清干净了。
+		UE_LOG(LogTemp, Warning, TEXT("[AI] interrupt: could not force idle (blackboard not ready, reason=%s)"),
+			*ReasonCode);
+	}
+}
+
+bool ASteampuckCatAIController::ForceIdle(const FString& Reason)
+{
+	UBlackboardComponent* BlackboardComp = GetBlackboardComponent();
+	if (!BlackboardComp)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[AI] force idle failed: no blackboard (reason=%s)"), *Reason);
+		return false;
+	}
+
+	// 引擎唯一的写行为权限：停（清目标 + 写 Default）。不产生新的行为状态。
+	DropPendingMove(TEXT("force_idle"));
+	BlackboardComp->ClearValue(TEXT("ChasingTarget"));
+	BlackboardComp->ClearValue(TEXT("TargetLocation"));
+
+	if (!WriteBehaviour(*BlackboardComp, TEXT("Default")))
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[AI] force idle failed: cannot write Default (reason=%s)"), *Reason);
+		return false;
+	}
+
+	UE_LOG(LogTemp, Warning, TEXT("[AI] force idle: reason=%s"), *Reason);
+	return true;
+}
+
+bool ASteampuckCatAIController::DropPendingMove(const TCHAR* Reason)
+{
+	if (!bHasPendingMove)
+	{
+		return false;
+	}
+
+	UE_LOG(LogTemp, Warning, TEXT("[AI] drop pending move: target=%s reason=%s elapsed=%.1fs (no completion event)"),
+		*PendingMove.TargetId, Reason, FPlatformTime::Seconds() - PendingMove.StartedAt);
+
+	bHasPendingMove = false;
+	PendingMove = FPendingMove();
+	LastMoveResultCode.Reset();
+	return true;
+}
+
+void ASteampuckCatAIController::SyncObservedBehaviour()
+{
+	const FString Observed = ReadBehaviourName();
+	if (Observed.Equals(LastObservedBehaviourName, ESearchCase::IgnoreCase))
 	{
 		return;
 	}
 
-	bHasPendingTool = false;
+	// 行为树的 SetNPCBehaviour 任务直接写黑板，不经过 WriteBehaviour；在这里补一次同步。
+	// 状态迁移本身也是「状态回到 idle」的验收证据，所以用 Warning 记一行（只在真的变化时）。
+	UE_LOG(LogTemp, Warning, TEXT("[AI] behaviour %s -> %s"),
+		LastObservedBehaviourName.IsEmpty() ? TEXT("<none>") : *LastObservedBehaviourName, *Observed);
 
-	// 先把要用的信息取出来，再清空 PendingMove。
-	const FString PendingTargetId = PendingMove.TargetId;
-	AActor* Target = PendingMove.Target.Get();
-	APawn* Cat = GetPawn();
-	const double DistanceM = (Target && Cat)
-		? FVector::Dist(Cat->GetActorLocation(), Target->GetActorLocation()) / 100.0
-		: -1.0;
-
-	PendingMove = FPendingMove();
-
-	// 现场快照：BT 上报时跟随组件处于什么状态、当前是什么行为状态、离目标还有多远。
-	{
-		const UEnum* StatusEnum = StaticEnum<EPathFollowingStatus::Type>();
-		const EPathFollowingStatus::Type Status = GetPathFollowingComponent()
-			? GetPathFollowingComponent()->GetStatus()
-			: EPathFollowingStatus::Idle;
-
-		UE_LOG(LogTemp, Warning,
-			TEXT("[LLM] report pending tool: succeeded=%s | state=%s | pf_status=%s | distance=%.1fm"),
-			bSucceeded ? TEXT("true") : TEXT("false"),
-			*CurrentStateId,
-			StatusEnum ? *StatusEnum->GetNameStringByValue(static_cast<int64>(Status)) : TEXT("<unknown>"),
-			DistanceM);
-	}
-
-	if (bSucceeded)
-	{
-		TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
-		Result->SetStringField(TEXT("target"), PendingTargetId);
-		Result->SetStringField(TEXT("target_name"), Target ? Target->GetActorNameOrLabel() : TEXT("?"));
-		Result->SetNumberField(TEXT("final_distance_m"), DistanceM >= 0.0 ? RoundToTenth(DistanceM) : 0.0);
-
-		FString Json;
-		const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Json);
-		FJsonSerializer::Serialize(Result.ToSharedRef(), Writer);
-
-		SendToolResult(TEXT("move_to"), true, TEXT("Succeeded"), Json, FString(), FString());
-	}
-	else
-	{
-		// 失败后清掉目标：否则行为树会每帧重试同一条走不通的路线（寻路开销 + 噪声），
-		// 而模型已经拿到 Failed，接下来该由它决定要不要换目标。
-		if (UBlackboardComponent* BlackboardComp = GetBlackboardComponent())
-		{
-			BlackboardComp->ClearValue(TEXT("ChasingTarget"));
-		}
-
-		SendToolResult(TEXT("move_to"), false, TEXT("Failed"), FString(),
-			TEXT("unreachable"),
-			TEXT("走不过去（可能被挡住或目标不可达）；先 query_world 换个目标"));
-	}
-}
-
-bool ASteampuckCatAIController::HasPendingTool() const
-{
-	return bHasPendingTool;
+	LastObservedBehaviourName = Observed;
+	PushHintsToBrain();
 }
 
 // ---------------------------------------------------------------------------
@@ -473,8 +870,9 @@ FString ASteampuckCatAIController::BuildWorldSnapshot()
 	if (PlayerPawn)
 	{
 		TSharedPtr<FJsonObject> PlayerObj = MakeShared<FJsonObject>();
-		const double DistanceM = FVector::Dist(Cat->GetActorLocation(), PlayerPawn->GetActorLocation()) / 100.0;
-		PlayerObj->SetNumberField(TEXT("distance_m"), RoundToTenth(DistanceM));
+		// 距离一律整数米（同感知载荷：double 的 %g 会打出 30.200000000000003）。
+		PlayerObj->SetNumberField(TEXT("distance_m"),
+			FMath::RoundToInt(FVector::Dist(Cat->GetActorLocation(), PlayerPawn->GetActorLocation()) / 100.0));
 		PlayerObj->SetStringField(TEXT("direction"), DirectionWord(Cat, PlayerPawn->GetActorLocation()));
 
 		bool bVisible = false;
@@ -537,7 +935,7 @@ FString ASteampuckCatAIController::BuildWorldSnapshot()
 		Item->SetStringField(TEXT("id"), RegisterActor(Actor));
 		Item->SetStringField(TEXT("name"), Name);
 		Item->SetStringField(TEXT("category"), TEXT("interactable"));
-		Item->SetNumberField(TEXT("distance_m"), RoundToTenth(Nearby[Index].DistanceCm / 100.0));
+		Item->SetNumberField(TEXT("distance_m"), FMath::RoundToInt(Nearby[Index].DistanceCm / 100.0));
 		Item->SetStringField(TEXT("direction"), DirectionWord(Cat, Actor->GetActorLocation()));
 
 		NearbyJson.Add(MakeShared<FJsonValueObject>(Item));
@@ -763,13 +1161,37 @@ bool ASteampuckCatAIController::WriteBehaviour(UBlackboardComponent& BlackboardC
 	BlackboardComp.SetValueAsEnum(TEXT("NPCBehaviour"), Value);
 	CurrentStateId = FString(ValueName).ToLower();
 
-	// 把最新状态同步给 LLM（每次请求的 system prompt 都会带上"当前状态"）。
-	if (Brain.IsValid())
-	{
-		Brain->SetCurrentStateHint(ReadBehaviourName());
-	}
+	// 自己写的状态也算「已观察」，Tick 里的黑板同步不会把它再记一遍 / 再推一次。
+	LastObservedBehaviourName = ReadBehaviourName();
+
+	// 把最新状态与意图同步给 LLM（每次请求的 system prompt 都会带上）。
+	PushHintsToBrain();
 
 	return true;
+}
+
+void ASteampuckCatAIController::PushHintsToBrain()
+{
+	if (!Brain.IsValid())
+	{
+		return;
+	}
+
+	Brain->SetCurrentStateHint(ReadBehaviourName());
+	Brain->SetPersistentIntentHint(DescribeIntent());
+}
+
+FString ASteampuckCatAIController::DescribeIntent() const
+{
+	// 正在去某处：目标 id + 投影后的目标点，模型据此知道"我正在做什么"。
+	// 其余状态交给注册表的状态→意图表（加一个状态不用改这里）。
+	if (bHasPendingMove && !PendingMove.TargetId.IsEmpty())
+	{
+		return FString::Printf(TEXT("正在前往 %s（目标点 %s）"),
+			*PendingMove.TargetId, *PendingMove.GoalLocation.ToCompactString());
+	}
+
+	return BuildPersistentIntentHint(ReadBehaviourName());
 }
 
 APawn* ASteampuckCatAIController::GetPlayerPawn() const
@@ -793,6 +1215,9 @@ void ASteampuckCatAIController::SendToolResult(const FString& ToolId, bool bOk, 
 	Result.ResultJson = ResultJson;
 	Result.ErrorCode = ErrorCode;
 	Result.ErrorHint = ErrorHint;
+	// 决策代号 + 步数：大脑只接受当前链、当前步的回填；对不上就丢弃并记 stale。
+	Result.DecisionSerial = ActiveToolDecisionSerial;
+	Result.Step = ActiveToolStep;
 
 	Brain->ReportToolResult(Result);
 }

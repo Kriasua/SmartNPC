@@ -22,9 +22,10 @@ const TArray<FActionRuntime>& GetActionRuntimes()
 		},
 		{
 			TEXT("move_to"),
-			TEXT("走向一个目标，走路期间会阻塞，到达或失败后返回结果。target 只能用 query_world 返回的 id。"),
+			TEXT("走向一个目标：立即返回 started，不会阻塞本次决策。到达或失败时引擎会发一条 "
+				"ActionCompleted 事件另行通知，所以说完「这就去」就可以结束本次决策。target 只能用 query_world 返回的 id。"),
 			TEXT("{\"target\": \"目标 id，例如 player:0 或 actor:3\"}"),
-			EToolKind::BlockingBT,
+			EToolKind::AsyncBT,
 			[](AAIController& Controller, UBlackboardComponent& BlackboardComp, const FNPCDecision& Decision)
 			{
 				ASteampuckCatAIController* Cat = Cast<ASteampuckCatAIController>(&Controller);
@@ -112,4 +113,35 @@ FString BuildAvailableToolsHint()
 		Ids.Add(Spec.Id);
 	}
 	return FString::Printf(TEXT("可用工具：%s，也可以直接用 final_answer"), *FString::Join(Ids, TEXT(", ")));
+}
+
+FString BuildPersistentIntentHint(const FString& StateName)
+{
+	// 状态 → 意图。只描述「我正在做什么」，不写黑板、不启动行为。
+	// 加一个行为状态：这里加一行（GoTo 的意图带目标 id，由控制器单独拼）。
+	struct FStateIntent
+	{
+		const TCHAR* State;
+		const TCHAR* Intent;
+	};
+
+	static const FStateIntent Table[] =
+	{
+		{ TEXT("idle"),   TEXT("原地待命") },
+		{ TEXT("patrol"), TEXT("在巡逻点之间巡逻") },
+		{ TEXT("follow"), TEXT("跟随玩家") },
+		{ TEXT("combat"), TEXT("与玩家交战") },
+		{ TEXT("goto"),   TEXT("正在前往目标") },
+	};
+
+	const FString Wanted = StateName.TrimStartAndEnd();
+	for (const FStateIntent& Row : Table)
+	{
+		if (Wanted.Equals(Row.State, ESearchCase::IgnoreCase))
+		{
+			return Row.Intent;
+		}
+	}
+
+	return TEXT("原地待命");
 }
